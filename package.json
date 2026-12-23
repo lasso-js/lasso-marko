@@ -19,20 +19,18 @@
   "author": "Patrick Steele-Idem <pnidem@gmail.com>",
   "main": "./lasso-marko-plugin.js",
   "scripts": {
-    "test": "mocha --ui bdd --reporter spec --timeout 10000 ./test",
-    "test:ci": "vertest --epilogue=verbose"
+    "test": "mocha --ui bdd --reporter spec --timeout 10000 ./test"
   },
   "devDependencies": {
-    "@marko/compiler": "^5.33.0",
+    "@marko/compiler": "^5.46.0",
     "chai": "^4.1.2",
     "lasso": "^4.0.3",
-    "marko": "^5.31.0",
-    "mocha": "^8.2.1",
-    "vertest": "^1.0.2"
+    "marko": "^5.44.0",
+    "mocha": "^12.0.3"
   },
   "peerDependencies": {
-    "@marko/compiler": "^5.33.0",
-    "lasso": "3 - 4",
-    "marko": "^5"
+    "@marko/compiler": "^5.46.0",
+    "lasso": "^4",
+    "marko": "^5.44.0"
   }
 }

@@ -1,0 +1,5 @@
+{
+  "<installed-split>": {
+    "template": "./node_modules/installed-ui/split/index.marko"
+  }
+}
