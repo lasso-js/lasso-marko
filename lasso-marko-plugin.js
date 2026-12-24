@@ -1,309 +1,280 @@
 "use strict";
 
+const { createRequire } = require("node:module");
 const nodePath = require("path");
-const lassoVersion = getVersion("lasso");
-const markoCompilerVersion = getVersion("@marko/compiler");
-const emptyCodeReg = /\s*(?:"use strict";?|\/\/.*$|\/\*.*?\*\/)+\s*/gm;
-const manifestDepReg = /^package(?::\s*|\s+)(.*)$/;
+// Client entries containing only extracted styles need no browser script.
+const stylesOnly =
+  /^(?:"use strict";\s*)?(?:require\("(?:[^"\\]|\\.)*\?marko-virtual=\.[^"]+"\);\s*)*$/;
+const generated = Symbol("markoFiles");
 const isDev = !process.env.NODE_ENV || process.env.NODE_ENV === "development";
+const markoVersion = getVersion("marko");
+const compilerVersion = getVersion("@marko/compiler");
 
-if (markoCompilerVersion[0] < 5 || markoCompilerVersion[1] < 33) {
+if (!isVersion5(markoVersion, 44) || !isVersion5(compilerVersion, 46)) {
   throw new Error(
-    "lasso-marko-plugin@5 requires marko >= 5 and @marko/compiler >= 5.33, install lasso-marko-plugin@3 for older marko versions."
+    `lasso-marko@6 requires marko@^5.44.0 and @marko/compiler@^5.46.0, but found marko@${markoVersion} and @marko/compiler@${compilerVersion}. For older versions install lasso-marko@5.`,
   );
 }
 
-if (lassoVersion[0] < 3) {
-  throw new Error(
-    "lasso-marko-plugin@5 requires lasso >= 3, install lasso-marko-plugin@3 for older lasso versions."
-  );
-}
-
-const compiler = require("@marko/compiler");
-compiler.configure({
-  cache: new Map()
-});
+const { Compiler, isVirtualFile } = require("@marko/compiler/core");
+const markoCompiler = require("@marko/compiler");
 
 module.exports = function (lasso, config = {}) {
+  if (config.babelConfig) {
+    throw new Error(
+      'lasso-marko: the "babelConfig" option is no longer supported. To run Babel over compiled templates, add a lasso require transform such as "lasso-babel-transform" with ".marko" and ".marko-js" in its "extensions".',
+    );
+  }
+
   const lassoConfig = lasso.config.rawConfig;
   const isMultiFile = !(lassoConfig.bundlingEnabled || lassoConfig.minify);
-  const baseConfig = {
-    modules: "cjs",
-    babelConfig: config.babelConfig || {
-      comments: false,
-      compact: false,
-      babelrc: false,
-      configFile: false,
-      browserslistConfigFile: false,
-      caller: {
-        name: "lasso-marko",
-        supportsStaticESM: true,
-        supportsDynamicImport: true,
-        supportsTopLevelAwait: true,
-        supportsExportNamespaceFrom: true,
-      }
-    },
-    writeVersionComment: isMultiFile,
-    sourceMaps: isMultiFile && "inline",
-    runtimeId: config.runtimeId,
-  };
+  // Plugins listed after this one can replace Lasso's resolver.
+  lasso.on("lassoConfigured", () => addRuntimeBuiltins(lasso.config));
 
-  lasso.on("lassoCacheCreated", function (cacheInfo) {
-    cacheInfo.lassoCache.configureCacheDefaults({
-      "*": {
-        "marko/meta": {
-          store: "memory",
-          encoding: "utf8",
-          valueType: "json",
-        },
-      },
-      production: {
-        "marko/meta": {
-          store: "disk",
-          encoding: "utf8",
-          valueType: "json",
-        },
-      },
+  const dom = new Map();
+  let compiler;
+  // Made by the first build, as the app can call `compiler.configure` until then.
+  const getCompiler = () =>
+    (compiler ??= new Compiler({
+      // Picks the API of a template that is valid in both.
+      translator: markoCompiler.globalConfig.translator,
+      optimize: getServerOptimize(),
+      runtimeId: config.runtimeId,
+      browserManifests: true,
+      // Unbundled output carries them inline.
+      sourceMaps: isMultiFile,
+    }));
+
+  let refreshing;
+  if (isDev) {
+    lasso.on("beforeBuildPage", () => {
+      // What changed is out of the compiler once this returns, and out of `dom`
+      // once it resolves.
+      refreshing = getCompiler()
+        .project.revalidate()
+        .then((stale) => {
+          for (const path of stale) dom.delete(path);
+        });
     });
+  }
+
+  lasso.dependencies.registerRequireExtension("marko-js", {
+    async getLastModified() {
+      return -1;
+    },
+    async read(path, context) {
+      const file = context[generated]?.get(path);
+      if (!file)
+        throw new Error(`lasso-marko: missing generated script ${path}`);
+      return inlineMap(file.code, file.map, "js");
+    },
   });
 
-  const domOutputConfig = {
-    ...baseConfig,
-    output: "dom",
-  };
+  // Lasso resolves `url()` from `dir`. It treats styles with the same code as one,
+  // but the same `url()` in another template can be another file.
+  lasso.dependencies.registerStyleSheetType("marko-css", {
+    properties: { virtualPath: "string", dir: "string", code: "string" },
+    calculateKey() {
+      return this.getPropsKey();
+    },
+    getDir() {
+      return this.dir;
+    },
+    getSourceFile() {
+      return this.virtualPath;
+    },
+    getLastModified() {
+      return -1;
+    },
+    read() {
+      return this.code;
+    },
+  });
+
   lasso.dependencies.registerRequireType("marko", {
-    properties: { path: "string" },
-
-    async init() {
-      this.path = this.resolvePath(this.path);
+    async getDependencies(context) {
+      if (refreshing) await refreshing;
+      let result = dom.get(this.path);
+      if (!result) {
+        result = getCompiler().compileSync(this.path, {
+          output: "dom",
+          modules: "cjs",
+        });
+        dom.set(this.path, result);
+      }
+      // A second build can invalidate this template before Lasso reads it.
+      this.code = inlineMap(result.code, result.map, "js");
+      return dependencies(context, result);
     },
 
-    async getDependencies(lassoContext) {
-      const meta = await getMeta(this.path, domOutputConfig, lassoContext);
-      const dir = nodePath.dirname(this.path);
-      const deps = [];
-
-      if (meta.manifestFiles) {
-        for (const file of meta.manifestFiles) {
-          deps.push(toManifestDep(dir, file));
-        }
-      }
-
-      if (meta.virtualFiles) {
-        for (const file of meta.virtualFiles) {
-          deps.push(toVirtualDep(dir, file));
-        }
-      }
-
-      return deps;
+    getLastModified() {
+      // Fingerprint the generated code, including after a restart.
+      return -1;
     },
 
-    async getLastModified(lassoContext) {
-      if (!isDev) return 1;
-
-      try {
-        const { watchFiles } = await getMeta(
-          this.path,
-          domOutputConfig,
-          lassoContext
-        );
-        const times = await Promise.all(
-          watchFiles
-            .concat(this.path)
-            .map((file) => lassoContext.getFileLastModified(file))
-        );
-        return Math.max(...times);
-      } catch (_) {
-        return -1;
-      }
-    },
-
-    async read(lassoContext) {
-      return (await compile(this.path, domOutputConfig, lassoContext)).code;
+    async read() {
+      return this.code;
     },
   });
 
-  for (const [name, config] of [
-    [
-      "marko-hydrate",
-      {
-        ...baseConfig,
-        output: "hydrate",
-        hydrateInit: true,
-      },
-    ],
-    [
-      "marko-dependencies",
-      {
-        ...baseConfig,
-        output: "hydrate",
-        hydrateInit: false,
-      },
-    ],
+  for (const [name, initializes] of [
+    ["marko-hydrate", true],
+    ["marko-dependencies", false],
   ]) {
     lasso.dependencies.registerPackageType(name, {
       properties: { path: "string" },
 
       async init() {
-        this.path = this.resolvePath(this.path);
+        // Lasso keeps a relative `from` relative.
+        this.path = nodePath.resolve(this.resolvePath(this.path));
       },
 
-      async getDependencies(lassoContext) {
-        const { code, meta } = await compile(this.path, config, lassoContext);
-        const dir = nodePath.dirname(this.path);
-        const deps = [];
-
-        if (meta.manifestFiles) {
-          for (const file of meta.manifestFiles) {
-            deps.push(toManifestDep(dir, file));
-          }
+      async getDependencies(context) {
+        const result = getCompiler().compileSync(this.path, {
+          entry: "client",
+          modules: "cjs",
+          init: initializes,
+        });
+        const deps = dependencies(context, result);
+        const { code } = result;
+        if (!stylesOnly.test(code) || result.files.some(isScript)) {
+          const suffix = initializes ? ".hydrate.js" : ".dependencies.js";
+          deps.push({
+            type: "require",
+            run: true,
+            virtualModule: {
+              path: this.path.slice(0, -".marko".length) + suffix,
+              read(_, done) {
+                done(null, code);
+              },
+            },
+          });
         }
-
-        if (meta.virtualFiles) {
-          for (const file of meta.virtualFiles) {
-            deps.push(toVirtualDep(dir, file));
-          }
-        }
-
-        if (code.replace(emptyCodeReg, "")) {
-          deps.push(
-            toVirtualDep(dir, {
-              virtualPath: `./${nodePath.basename(
-                this.path,
-                ".marko"
-              )}.hydrate.js`,
-              code: code,
-            })
-          );
-        }
-
         return deps;
       },
-
-      async getLastModified(lassoContext) {
-        if (!isDev) return 1;
-
-        try {
-          const { watchFiles } = await getMeta(this.path, config, lassoContext);
-          const times = await Promise.all(
-            watchFiles.map((file) => lassoContext.getFileLastModified(file))
-          );
-          return Math.max(...times);
-        } catch (_) {
-          return -1;
-        }
-      },
-
-      calculateKey() {
-        return `${name}:${this.path}`;
-      },
     });
-  }
-
-  function getMeta(path, config, lassoContext) {
-    return lassoContext.cache
-      .getCache("marko/meta")
-      .get(`${config.output}:${path}`, {
-        async builder() {
-          return (await compile(path, config, lassoContext)).meta;
-        },
-      });
-  }
-
-  async function compile(path, config, lassoContext) {
-    let virtualFiles;
-    let manifestFiles;
-    const dir = nodePath.dirname(path);
-    const compiled = await compiler.compileFile(path, {
-      ...config,
-      resolveVirtualDependency(from, { virtualPath, code }) {
-        const file = {
-          virtualPath:
-            from === path
-              ? virtualPath
-              : nodePath.relative(
-                  dir,
-                  nodePath.resolve(from, "..", virtualPath)
-                ),
-          code,
-        };
-
-        if (virtualFiles) {
-          virtualFiles.push(file);
-        } else {
-          virtualFiles = [file];
-        }
-        return false;
-      },
-    });
-
-    for (const item of compiled.meta.deps) {
-      if (typeof item === "string") {
-        const match = manifestDepReg.exec(item);
-        if (match) {
-          if (manifestFiles) {
-            manifestFiles.push(match[1]);
-          } else {
-            manifestFiles = [match[1]];
-          }
-        }
-      }
-    }
-
-    const meta = {
-      watchFiles: compiled.meta.watchFiles,
-      virtualFiles,
-      manifestFiles,
-    };
-
-    lassoContext.cache
-      .getCache("marko/meta")
-      .put(`${config.output}:${path}`, meta);
-
-    return {
-      code: compiled.code,
-      meta: meta,
-    };
   }
 };
 
-function toManifestDep(dir, file) {
-  return {
-    type: "package",
-    path: nodePath.resolve(dir, file),
-  };
+// The server compiles through `@marko/compiler/register`, which reads these from
+// `compiler.configure` and `MARKO_CONFIG`. They pick each template's id, so a page
+// only hydrates when the browser's compiler has the same.
+function getServerOptimize() {
+  const { optimize, optimizeKnownTemplates: knownTemplates } =
+    markoCompiler.globalConfig;
+  return knownTemplates && (optimize ?? optimizesByDefault())
+    ? { knownTemplates }
+    : optimize;
 }
 
-function toVirtualDep(dir, { code, virtualPath }) {
-  const type = virtualPath.slice(virtualPath.lastIndexOf(".") + 1);
-  const resolved = nodePath.resolve(dir, virtualPath);
+// How the compiler decides when `optimize` is not set.
+function optimizesByDefault() {
+  const { MARKO_DEBUG, NODE_ENV } = process.env;
+  return MARKO_DEBUG
+    ? MARKO_DEBUG === "false" || MARKO_DEBUG === "0"
+    : !!NODE_ENV && NODE_ENV !== "development";
+}
 
-  if (type === "js") {
-    return {
-      type: "require",
-      run: true,
-      virtualModule: {
-        path: resolved,
-        read(_, done) {
-          done(null, code);
-        },
-      },
-    };
+// Lasso predates package exports. Supply the Tags runtime's CommonJS
+// targets as fallbacks, keeping any routes the application configured. A page's
+// resolver can be created before it is known whether to optimize, so add both.
+function addRuntimeBuiltins(lassoConfig) {
+  const resolver = lassoConfig.getResolver();
+  const builtins = {
+    ...(resolver?.builtins || lassoConfig.rawConfig.require?.builtins),
+  };
+  const { getRuntimeEntryFiles } = require("marko/translator");
+  const fromMarko = createRequire(require.resolve("marko/translator"));
+  for (const id of [
+    ...getRuntimeEntryFiles("dom", false),
+    ...getRuntimeEntryFiles("dom", true),
+  ]) {
+    if (id.startsWith("@marko/runtime-tags/")) {
+      builtins[id] ??= fromMarko.resolve(id);
+      if (id.endsWith("/dom")) {
+        const compat = id + "/compat.feat";
+        builtins[compat] ??= fromMarko.resolve(compat);
+      }
+    }
   }
-
-  return {
-    type,
-    virtualPath: resolved,
-    code,
-  };
+  lassoConfig.setResolver({ ...resolver, builtins });
 }
 
-function getVersion(pkg) {
+function getVersion(name) {
   try {
-    const { version } = require(`${pkg}/package.json`);
-    const [major, minor, patch] = version.split(".");
-    return [parseInt(major, 10), parseInt(minor, 10), parseInt(patch, 10)];
+    return require(name + "/package.json").version;
   } catch {
-    return [0, 0, 0];
+    return "(none)";
   }
+}
+
+function isVersion5(version, minMinor) {
+  const [major, minor] = version.split(".");
+  return major === "5" && minor >= minMinor;
+}
+
+function isScript(file) {
+  return file.id.endsWith(".js");
+}
+
+function dependencies(context, { browserManifests, files }) {
+  const deps = [];
+  if (browserManifests) {
+    for (const path of browserManifests) deps.push({ type: "package", path });
+  }
+  if (files.length) {
+    const modules = context[generated] || registerFiles(context);
+    for (const file of files) {
+      if (isScript(file)) {
+        modules.set(file.id + ".marko-js", file);
+      } else if (file.code) {
+        const type = nodePath.extname(file.id).slice(1);
+        deps.push({
+          type,
+          virtualPath: file.id,
+          code: inlineMap(file.code, file.map, "css"),
+          ...(type === "css" &&
+            /url\(/i.test(file.code) && {
+              type: "marko-css",
+              dir: nodePath.dirname(file.id),
+            }),
+        });
+      }
+    }
+  }
+  return deps;
+}
+
+// Lasso inspects CommonJS and resolves its requires through the page context.
+// Its resolver only consults the filesystem for relative paths. Handle Marko
+// requests here and leave every other request to the original resolver.
+function registerFiles(context) {
+  const resolver = context.getResolver();
+  context.resolver = {
+    ...resolver,
+    resolveCached(request, dir, options) {
+      if (!request.includes("?") || !isVirtualFile(request))
+        return resolver.resolveCached(request, dir, options);
+      const id = nodePath.resolve(dir, request);
+      // Styles are already in the page's dependencies. Only scripts need
+      // a require handler and an id in the browser.
+      return id.endsWith(".js")
+        ? { path: id + ".marko-js", clientPath: context.getClientPath(id) }
+        : { path: id, voidRemap: true };
+    },
+  };
+  const modules = new Map();
+  context[generated] = modules;
+  return modules;
+}
+
+// Unbundled output carries its source maps inline.
+function inlineMap(code, map, lang) {
+  if (!map) return code;
+  const url = `data:application/json;charset=utf-8;base64,${Buffer.from(
+    typeof map === "string" ? map : JSON.stringify(map),
+  ).toString("base64")}`;
+  return lang === "js"
+    ? `${code}\n//# sourceMappingURL=${url}`
+    : `${code}\n/*# sourceMappingURL=${url} */`;
 }
