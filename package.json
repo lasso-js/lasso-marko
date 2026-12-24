@@ -1,6 +1,6 @@
 {
   "name": "lasso-marko",
-  "version": "5.0.3",
+  "version": "6.0.0",
   "description": "Lasso.js plugin to support compilation of Marko templates",
   "keywords": [
     "lasso",
